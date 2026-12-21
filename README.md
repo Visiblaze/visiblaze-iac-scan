@@ -11,7 +11,7 @@ jobs:
   infrastructure:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Visiblaze/visiblaze-iac-scan@<sha>
         with:
           tenant: your-tenant-id
@@ -36,6 +36,21 @@ for file contents:
 Your source is read on the runner, used to work out which resource a finding belongs to, and left
 there. If our storage were breached tomorrow, what an attacker would hold is a list of rule ids
 and line numbers — not your infrastructure.
+
+## Your custom Kubernetes rules
+
+If your Kubernetes policy in Visiblaze has custom rules, the action fetches them for this
+repository before the scan, using the same OIDC token as the upload (so the job needs
+`id-token: write`, as it already does to send). They come as Trivy checks that Visiblaze compiled
+and signed. The scanner runs them only when the signature verifies against the platform key it
+carries and the bundle names this repository; anything else is refused and the run summary says so.
+They run in their own Trivy pass on your plain manifests, beside the cross-object checks, and their
+findings carry your rule's id, title and severity.
+
+A rule with an UNLESS, a WHERE limit, exceptions, or one that replaces a default rule is decided
+in the cluster only; the summary names those. When the rules cannot be fetched (a dry run, a
+fork's pull request, an outage), the scan runs without them, and Visiblaze leaves their earlier
+findings as they were rather than marking them fixed.
 
 ## What it reads
 

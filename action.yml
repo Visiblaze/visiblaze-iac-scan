@@ -154,6 +154,12 @@ runs:
         ACTION_DIR: ${{ github.action_path }}
       run: |
         set -uo pipefail
+        # The shared helpers (scripts/common.sh): messages and annotations within the step's shared
+        # budget, the retrying upload. Loaded first, so every message goes through them.
+        VBZ_NAME=visiblaze-iac
+        # shellcheck disable=SC1091
+        . "${GITHUB_ACTION_PATH:-${ACTION_DIR}}/scripts/common.sh" || { echo "::error::visiblaze-iac: scripts/common.sh is missing from the action"; echo "delivery-status=failed" >> "$GITHUB_OUTPUT"; exit 1; }
+        vbz_annotation_budget_reset iac
 
         # ── Booleans, validated ─────────────────────────────────────────────────────────
         #
@@ -164,7 +170,7 @@ runs:
           case "$(printf '%s' "$2" | tr 'A-Z' 'a-z')" in
             true|yes|1|on)     printf 'true'  ;;
             false|no|0|off|"") printf 'false' ;;
-            *) echo "::error::visiblaze-iac: ${1} must be true or false, got '${2}'" >&2
+            *) vbz_operational error Visiblaze "visiblaze-iac: ${1} must be true or false, got '${2}'" >&2
                printf 'invalid' ;;
           esac
         }
@@ -181,7 +187,7 @@ runs:
         STATUS="failed"
         bail() {
           local level="$1"; shift
-          echo "::${level}::visiblaze-iac: $*"
+          vbz_operational "${level}" Visiblaze "visiblaze-iac: $*"
           echo "status=${STATUS}" >> "$GITHUB_OUTPUT"
           echo "delivery-status=failed" >> "$GITHUB_OUTPUT"
           printf 'findings=\ndeclarations=\ncomplete=false\n' >> "$GITHUB_OUTPUT"
@@ -190,7 +196,7 @@ runs:
           # are real whether or not we stored them. Zero before the scan, so earlier failures
           # are untouched.
           if [ "${HIT:-0}" -gt 0 ]; then
-            echo "::error::visiblaze-iac: ${HIT} finding(s) at or above ${IN_FAIL_ON}"
+            vbz_verdict error Visiblaze "visiblaze-iac: ${HIT} finding(s) at or above ${IN_FAIL_ON}"
             exit 2
           fi
           if [ "${IN_FAIL_ON_ERROR}" = "true" ]; then exit 1; fi
@@ -202,7 +208,7 @@ runs:
         # to, a path outside the checkout, an input value nobody can run. None is an outage, and a
         # green job on any of them is indistinguishable from a clean scan.
         fatal() {
-          echo "::error::visiblaze-iac: $*"
+          vbz_operational error Visiblaze "visiblaze-iac: $*"
           echo "status=failed" >> "$GITHUB_OUTPUT"
           echo "delivery-status=failed" >> "$GITHUB_OUTPUT"
           printf 'findings=\ndeclarations=\ncomplete=false\n' >> "$GITHUB_OUTPUT"
@@ -290,7 +296,7 @@ runs:
         REPO_KEY="${IN_REPO_KEY}"
         [ -n "${REPO_KEY}" ] || REPO_KEY="github#${GH_REPOSITORY_ID}"
 
-        echo "::notice::visiblaze-iac: this action does not upload your source. Findings carry a path and a line; file contents are read on this runner and left here."
+        vbz_operational notice Visiblaze "visiblaze-iac: this action does not upload your source. Findings carry a path and a line; file contents are read on this runner and left here."
 
         # ── Fetch and verify ────────────────────────────────────────────────────────────
         WORK="$(mktemp -d)"
@@ -391,7 +397,9 @@ runs:
         REL="${TARGET#"${WS}"}"
         REL="${REL#/}"
         BASE_COMMIT=""
-        if [ -n "${BASE_SHA:-}" ] && [ "${IN_DRY_RUN}" != "true" ] && git -C "${WS}" rev-parse --git-dir >/dev/null 2>&1; then
+        BASE_FAILED=""
+        # Also in a dry run: the comparison is local and sends nothing.
+        if [ -n "${BASE_SHA:-}" ] && git -C "${WS}" rev-parse --git-dir >/dev/null 2>&1; then
           BASE_WT="${WORK}/base"
           BASE_REF_FETCHED="yes"
           git -C "${WS}" fetch --no-tags --quiet --depth=200 origin "+${BASE_SHA}:refs/visiblaze/base" 2>/dev/null \
@@ -406,7 +414,50 @@ runs:
             BASE_COMMIT="${MERGE_BASE}"
             echo "visiblaze-iac: comparing against merge base ${MERGE_BASE}"
           else
-            echo "::warning::visiblaze-iac: could not resolve the merge base of ${MB_HEAD} and ${BASE_SHA}; sending the head only, so this pull request's check will report no baseline"
+            vbz_operational warning Visiblaze "visiblaze-iac: could not resolve the merge base of ${MB_HEAD} and ${BASE_SHA}; sending the head only, so this pull request's check will report no baseline"
+          fi
+        fi
+
+        # ── The repository's custom Kubernetes rules ────────────────────────────────────
+        #
+        # The rules a tenant authored in its Kubernetes policy, compiled and signed by Visiblaze and
+        # served for this repository only. The scanner runs them only if the signature verifies
+        # against the platform key it carries and the bundle names this repository, so nothing
+        # fetched here can run unless Visiblaze signed it for this repository.
+        #
+        # Never fatal, and never a reason to skip the scan. A run without them says so in its
+        # payload, and the platform then leaves their earlier findings as they were rather than
+        # reading their silence as fixed. Skipped on a dry run (nothing is sent, and a dry run needs
+        # no token), without an OIDC token (a fork's pull request), and with a pinned scanner too
+        # old to take them.
+        CUSTOM_RULES=""
+        if [ "${IN_DRY_RUN}" != "true" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          # `scan --help` exits non-zero, which pipefail would carry through a pipe into grep.
+          scan_help="$("${BUNDLE}/visiblaze-iac" scan --help 2>&1 || true)"
+          if [[ "${scan_help}" == *"-custom-rules"* ]]; then
+            ( umask 077; printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" > "${WORK}/rules-mint.cfg" )
+            RULES_OIDC=$(curl -sS --config "${WORK}/rules-mint.cfg" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=visiblaze-iac-findings" 2>/dev/null | jq -r '.value // empty')
+            rm -f "${WORK}/rules-mint.cfg"
+            if [ -n "${RULES_OIDC}" ]; then
+              echo "::add-mask::${RULES_OIDC}"
+              ( umask 077; printf 'header = "Authorization: Bearer %s"\n' "${RULES_OIDC}" > "${WORK}/rules.cfg" )
+              rules_code=$(curl -sS -o "${WORK}/k8s-custom-rules.json" -w '%{http_code}' --max-time 30 --compressed \
+                --config "${WORK}/rules.cfg" \
+                -X POST "${origin}/v1/code/k8s-custom-rules" \
+                -H "Content-Type: application/json" \
+                -H "x-visiblaze-tenant: ${IN_TENANT}" \
+                --data "$(jq -cn --arg k "${REPO_KEY}" '{repo_key: $k}')" 2>/dev/null) || rules_code=000
+              rm -f "${WORK}/rules.cfg"
+              if [ "${rules_code}" = "200" ] && jq -e '.format == 1 and (.rules | type == "array")' "${WORK}/k8s-custom-rules.json" >/dev/null 2>&1; then
+                CUSTOM_RULES="${WORK}/k8s-custom-rules.json"
+                echo "visiblaze-iac: $(jq '.rules | length' "${CUSTOM_RULES}") custom Kubernetes rule(s) of this repository's policy will run"
+              else
+                vbz_operational warning Visiblaze "visiblaze-iac: this repository's custom Kubernetes rules could not be fetched (HTTP ${rules_code}); scanning without them, and their earlier findings stay as they were"
+              fi
+            else
+              vbz_operational warning Visiblaze "visiblaze-iac: could not mint a token to fetch the custom Kubernetes rules; scanning without them"
+            fi
           fi
         fi
 
@@ -417,11 +468,13 @@ runs:
         # bypass both and fail the customer's job for a reason they did not opt into.
         #
         # Made explicit: `shell: bash` runs this as `bash -eo pipefail`, so errexit was still on
-        # and a failed scan below ended the step at `rc=$?`, before bail (SCRUM-17391).
+        # and a failed scan below ended the step at `rc=$?`, before bail.
         set +e
-        scan_tree() { # root commit out
-          local root="$1" commit="$2" out="$3" path="$1" rc
+        scan_tree() { # root commit out [soft]: soft returns 1 instead of bailing
+          local root="$1" commit="$2" out="$3" soft="${4:-}" path="$1" rc
+          local custom=()
           [ -z "${REL}" ] || path="$1/${REL}"
+          [ -z "${CUSTOM_RULES}" ] || custom=(--custom-rules "${CUSTOM_RULES}")
           "${BUNDLE}/visiblaze-iac" scan \
             --path "${path}" \
             --repo-root "${root}" \
@@ -432,11 +485,17 @@ runs:
             --trivy "${BUNDLE}/trivy" \
             --trivy-cache "${CHECKS_DIR}" \
             --timeout "${IN_TIMEOUT}" \
+            ${custom[@]+"${custom[@]}"} \
             --out "${out}"
           rc=$?
-          [ "$rc" -eq 0 ] || bail error "the scan of ${commit} did not complete (exit ${rc})"
-          jq -e '.findings | type == "array"' "${out}" >/dev/null 2>&1 \
-            || bail error "the scan of ${commit} wrote no readable payload"
+          if [ "$rc" -ne 0 ]; then
+            [ -n "${soft}" ] && return 1
+            bail error "the scan of ${commit} did not complete (exit ${rc})"
+          fi
+          if ! jq -e '.findings | type == "array"' "${out}" >/dev/null 2>&1; then
+            [ -n "${soft}" ] && return 1
+            bail error "the scan of ${commit} wrote no readable payload"
+          fi
         }
 
         PAYLOAD="${WORK}/iac-payload.json"
@@ -447,9 +506,28 @@ runs:
           if [ -n "${REL}" ] && [ ! -d "${BASE_WT}/${REL}" ]; then
             mkdir -p "${BASE_WT}/${REL}"
           fi
-          scan_tree "${BASE_WT}" "${BASE_COMMIT}" "${BASE_PAYLOAD}"
+          # A failed merge-base scan never costs the head's result: the head is still scanned,
+          # reported and held to fail-on, and the run says nothing could be compared.
+          if ! scan_tree "${BASE_WT}" "${BASE_COMMIT}" "${BASE_PAYLOAD}" soft; then
+            vbz_operational warning Visiblaze "visiblaze-iac: the scan of the merge base ${BASE_COMMIT} did not complete, so no finding can be shown to be new; the head is still scanned and reported"
+            BASE_COMMIT=""
+            BASE_FAILED="yes"
+          fi
         fi
         scan_tree "${WS}" "${GH_SHA}" "${PAYLOAD}"
+
+
+        # Each head finding on its file and line in the pull request, worst first (never the
+        # merge base's). At most 10 per level; the job summary has the count of all of them.
+        jq -r '.findings // [] | map(. + {rank: ({"critical":0,"high":1,"medium":2,"low":3}[(.severity // "" | ascii_downcase)] // 4)})
+               | sort_by(.rank) | .[]
+               | [ (if .rank <= 1 then "error" elif .rank == 2 then "warning" else "notice" end),
+                   (.path // ""), ((.start_line // 1) | tostring),
+                   ("Visiblaze: " + (.title // .rule_id // "infrastructure finding")),
+                   (((.severity // "") | ascii_upcase) + " " + (.rule_id // "") + ". " + (.why // "") + (if (.remediation // "") != "" then " Fix: " + .remediation else "" end))
+                 ] | map(gsub("[\t\n\r]"; " ")) | @tsv' "${PAYLOAD}" > "${WORK}/annotations.tsv" 2>/dev/null || : > "${WORK}/annotations.tsv"
+        vbz_annotate "${WORK}/annotations.tsv" "the job summary"
+        vbz_annotation_finish "the job summary"
 
         N_FIND=$(jq '.findings | length' "${PAYLOAD}")
         N_DECL=$(jq '.declarations // [] | length' "${PAYLOAD}")
@@ -502,14 +580,29 @@ runs:
         fi
         enforce_fail_on() {
           if [ "${HIT}" -gt 0 ]; then
-            echo "::error::visiblaze-iac: ${HIT} finding(s) at or above ${IN_FAIL_ON}"
+            vbz_verdict error Visiblaze "visiblaze-iac: ${HIT} finding(s) at or above ${IN_FAIL_ON}"
             exit 2
           fi
         }
 
         if [ "${IN_DRY_RUN}" = "true" ]; then
           echo "delivery-status=dry-run" >> "$GITHUB_OUTPUT"
-          echo "::notice::visiblaze-iac: dry run — ${N_FIND} finding(s), ${N_DECL} resource(s) located, nothing sent"
+          vbz_operational notice Visiblaze "visiblaze-iac: dry run — ${N_FIND} finding(s), ${N_DECL} resource(s) located, nothing sent"
+          if [ -n "${BASE_FAILED}" ]; then
+            echo "visiblaze-iac: compared with the merge base: no finding can be shown to be new (the merge-base scan did not complete)"
+            echo "_Compared with the merge base: no finding can be shown to be new (the merge-base scan did not complete)._" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "${BASE_COMMIT}" ]; then
+            # Same identity as the platform's: rule, file and resource.
+            N_NEW=$(jq -n --slurpfile h "${PAYLOAD}" --slurpfile b "${BASE_PAYLOAD}" '
+              def k: "\(.rule_id)|\(.path)|\(.resource // "")";
+              ([$b[0].findings[] | k] | unique) as $old
+              | [$h[0].findings[] | k | select(. as $x | $old | index([$x]) | not)] | length' 2>/dev/null || echo "")
+            if [ -n "${N_NEW}" ]; then
+              echo "visiblaze-iac: compared with the merge base: ${N_NEW} new in this change, $((N_FIND - N_NEW)) already on the base branch"
+              echo "_Compared with the merge base: ${N_NEW} new in this change, $((N_FIND - N_NEW)) already on the base branch._" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
           jq -r '.findings[0:5][] | "  \(.severity)  \(.rule_id)  \(.path):\(.start_line)"' "${PAYLOAD}"
           enforce_fail_on
           exit 0
@@ -521,7 +614,7 @@ runs:
         # scanned and its fail-on is enforced below; nothing is sent, and that is said, not failed.
         if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ "${GH_EVENT:-}" = "pull_request" ] \
            && [ -n "${PR_HEAD_REPO:-}" ] && [ "${PR_HEAD_REPO}" != "${GH_REPOSITORY:-}" ]; then
-          echo "::warning::visiblaze-iac: this pull request comes from a fork (${PR_HEAD_REPO}), and GitHub issues no OIDC token to fork pull requests. Scanned on this runner and fail-on enforced; nothing was sent to Visiblaze."
+          vbz_operational warning Visiblaze "visiblaze-iac: this pull request comes from a fork (${PR_HEAD_REPO}), and GitHub issues no OIDC token to fork pull requests. Scanned on this runner and fail-on enforced; nothing was sent to Visiblaze."
           echo "delivery-status=failed" >> "$GITHUB_OUTPUT"
           enforce_fail_on
           exit 0
@@ -541,18 +634,21 @@ runs:
         echo "::add-mask::${OIDC}"
         ( umask 077; printf 'header = "Authorization: Bearer %s"\n' "${OIDC}" > "${WORK}/upload.cfg" )
 
+        # vbz_post (scripts/common.sh): a 429 (honouring Retry-After), 502, 503, 504 or no response
+        # is retried a few times before the upload counts as failed.
         send() { # payload label
           local body="${WORK}/response-$2.json" code
           gzip -c "$1" > "${WORK}/payload-$2.gz"
-          code=$(curl -sS -o "${body}" -w '%{http_code}' \
+          code="$(vbz_post "${body}" \
             --config "${WORK}/upload.cfg" \
             -X POST "${IN_API_URL}" \
             -H "Content-Type: application/json" \
             -H "Content-Encoding: gzip" \
             -H "x-visiblaze-tenant: ${IN_TENANT}" \
-            --data-binary "@${WORK}/payload-$2.gz") || true
+            --data-binary "@${WORK}/payload-$2.gz")"
           case "${code}" in
-            2*) echo "::notice::visiblaze-iac: sent the $2 scan: $(jq '.findings | length' "$1") finding(s), $(jq '.declarations // [] | length' "$1") resource location(s)" ;;
+            2*) vbz_operational notice Visiblaze "visiblaze-iac: sent the $2 scan: $(jq '.findings | length' "$1") finding(s), $(jq '.declarations // [] | length' "$1") resource location(s)" ;;
+            429) bail error "Visiblaze is limiting uploads for this workspace right now, so the $2 upload was not accepted after retrying (HTTP 429). Re-run the job later." ;;
             *)  bail error "the ingest refused the $2 upload (HTTP ${code}): $(head -c 300 "${body}" 2>/dev/null)" ;;
           esac
         }
