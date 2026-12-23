@@ -431,6 +431,7 @@ runs:
         # no token), without an OIDC token (a fork's pull request), and with a pinned scanner too
         # old to take them.
         CUSTOM_RULES=""
+        DOCKERFILE_RULES=""
         if [ "${IN_DRY_RUN}" != "true" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
           # `scan --help` exits non-zero, which pipefail would carry through a pipe into grep.
           scan_help="$("${BUNDLE}/visiblaze-iac" scan --help 2>&1 || true)"
@@ -455,6 +456,24 @@ runs:
               else
                 vbz_operational warning Visiblaze "visiblaze-iac: this repository's custom Kubernetes rules could not be fetched (HTTP ${rules_code}); scanning without them, and their earlier findings stay as they were"
               fi
+              # The repository's Dockerfile rules (TNT-DKR-…), signed the same way, for a scanner
+              # that takes them. Same token, same rules: never fatal.
+              if [[ "${scan_help}" == *"-dockerfile-rules"* ]]; then
+                ( umask 077; printf 'header = "Authorization: Bearer %s"\n' "${RULES_OIDC}" > "${WORK}/rules.cfg" )
+                dkr_code=$(curl -sS -o "${WORK}/dockerfile-rules.json" -w '%{http_code}' --max-time 30 --compressed \
+                  --config "${WORK}/rules.cfg" \
+                  -X POST "${origin}/v1/code/dockerfile-rules" \
+                  -H "Content-Type: application/json" \
+                  -H "x-visiblaze-tenant: ${IN_TENANT}" \
+                  --data "$(jq -cn --arg k "${REPO_KEY}" '{repo_key: $k}')" 2>/dev/null) || dkr_code=000
+                rm -f "${WORK}/rules.cfg"
+                if [ "${dkr_code}" = "200" ] && jq -e '.format == 1 and (.rules | type == "array")' "${WORK}/dockerfile-rules.json" >/dev/null 2>&1; then
+                  DOCKERFILE_RULES="${WORK}/dockerfile-rules.json"
+                  echo "visiblaze-iac: $(jq '.rules | length' "${DOCKERFILE_RULES}") Dockerfile rule(s) of this repository's policy will run"
+                else
+                  vbz_operational warning Visiblaze "visiblaze-iac: this repository's Dockerfile rules could not be fetched (HTTP ${dkr_code}); scanning without them, and their earlier findings stay as they were"
+                fi
+              fi
             else
               vbz_operational warning Visiblaze "visiblaze-iac: could not mint a token to fetch the custom Kubernetes rules; scanning without them"
             fi
@@ -475,6 +494,7 @@ runs:
           local custom=()
           [ -z "${REL}" ] || path="$1/${REL}"
           [ -z "${CUSTOM_RULES}" ] || custom=(--custom-rules "${CUSTOM_RULES}")
+          [ -z "${DOCKERFILE_RULES}" ] || custom+=(--dockerfile-rules "${DOCKERFILE_RULES}")
           "${BUNDLE}/visiblaze-iac" scan \
             --path "${path}" \
             --repo-root "${root}" \
@@ -647,7 +667,14 @@ runs:
             -H "x-visiblaze-tenant: ${IN_TENANT}" \
             --data-binary "@${WORK}/payload-$2.gz")"
           case "${code}" in
-            2*) vbz_operational notice Visiblaze "visiblaze-iac: sent the $2 scan: $(jq '.findings | length' "$1") finding(s), $(jq '.declarations // [] | length' "$1") resource location(s)" ;;
+            2*)
+              # A 2xx says the upload was received, not that it was kept: the platform answers what it
+              # stored. kept_nothing (received, none of it kept) is a failed delivery, said as one,
+              # never "sent" (K8s test 2026-12-22: "sent 3573", 0 stored). Older platforms omit it.
+              if jq -e '.kept_nothing == true' "${body}" >/dev/null 2>&1; then
+                bail error "Visiblaze received the $2 scan ($(jq '.findings | length' "$1") finding(s)) but stored none of it: $(jq -r '[.not_applied_reason // empty] + (.notes // []) | join("; ")' "${body}" 2>/dev/null | head -c 600)"
+              fi
+              vbz_operational notice Visiblaze "visiblaze-iac: sent the $2 scan: $(jq '.findings | length' "$1") finding(s), Visiblaze stored $(jq '.stored // 0' "${body}" 2>/dev/null || echo 0), $(jq '.declarations // [] | length' "$1") resource location(s)" ;;
             429) bail error "Visiblaze is limiting uploads for this workspace right now, so the $2 upload was not accepted after retrying (HTTP 429). Re-run the job later." ;;
             *)  bail error "the ingest refused the $2 upload (HTTP ${code}): $(head -c 300 "${body}" 2>/dev/null)" ;;
           esac
