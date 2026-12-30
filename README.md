@@ -64,7 +64,22 @@ directories. Symlinks are not followed, so the scan cannot be pointed out of you
 everything it was pointed at — usually a timeout — and the step summary says so. A consumer that
 treats the two alike will report an all-clear for a scan that never finished.
 
-`fail-on` is your policy and fails the job on its own terms. `fail-on-error` governs only whether
+Files that could not be parsed are named in the summary and the log. Everything else is checked, and
+the findings those files had stay open until they can be read again.
+
+A `.trivyignore`, `.trivyignore.yaml` or `trivy.yaml` in your repository is not followed, and the
+summary says so when there is one: a committed file must not be able to switch findings off
+unseen. To accept a finding, use an exception in Visiblaze or a `trivy:ignore:<id>` comment on the
+resource; the summary lists those comments.
+
+`fail-on` does not follow your Visiblaze policies. It counts what the scanner found on this run, at the
+scanner's own severities: a rule your policy turns off or rates differently, and a finding with an
+exception, still count. For a check that follows your policies and exceptions, require the Visiblaze
+pull request check, or use the plan gate below for a Terraform plan.
+
+`fail-on` fails the job on its own terms: exit 2 for findings at that severity or
+above, exit 1 when the scan started and did not finish (a crash or a timeout), because then nothing
+was checked. `fail-on-error` governs only whether
 *our* failures break your build, and defaults to `false`: a scanner outage should not be the reason
 your pipeline goes red.
 
@@ -154,5 +169,7 @@ Trivy does not have:
 |---|---|---|
 | VSC-GHA-WFL-001 | high | `permissions: write-all` on a workflow or a job |
 | VSC-GHA-WFL-002 | high | an issue/PR title or body, comment, branch name or commit message interpolated into a `run:` or `github-script` script |
-| VSC-GHA-WFL-003 | critical | a `pull_request_target` workflow checking out the pull request's own code |
+| VSC-GHA-WFL-003 | critical | a `pull_request_target` workflow checking out the pull request's own code, or a `workflow_run` workflow checking out the triggering run's code |
 | VSC-GHA-WFL-004 | medium | a third-party Action pinned to a tag or branch instead of a full commit SHA |
+| VSC-GHA-WFL-005 | high | `ACTIONS_ALLOW_UNSECURE_COMMANDS: true` on a workflow, job or step |
+| VSC-GHA-WFL-006 | medium | a cloud login action (AWS, Google Cloud, Azure) using a stored long-lived key with no OIDC role or workload identity |

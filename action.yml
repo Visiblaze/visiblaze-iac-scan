@@ -48,6 +48,8 @@ inputs:
     description: >-
       Fail the job when a finding at or above this severity is present: critical, high, medium or
       low. Empty means report only, which is the right default for a check nobody is gating on yet.
+      It uses the scanner's own severities and does not follow your Visiblaze policies or exceptions;
+      the Visiblaze pull request check does.
     required: false
     default: ""
   timeout:
@@ -59,7 +61,9 @@ inputs:
   fail-on-error:
     description: >-
       Whether OUR failure breaks your build. Defaults to false: a scanner outage must not be the
-      reason your pipeline goes red. It does not govern `fail-on`, which is your own result.
+      reason your pipeline goes red. It does not govern `fail-on`, which is your own result: with
+      `fail-on` set, a scan that started and did not finish fails the job (exit 1), because nothing
+      was checked.
     required: false
     default: "false"
   dry-run:
@@ -185,6 +189,22 @@ runs:
         # refuses, no OIDC token. Ours, and governed by fail-on-error, so an outage on our side is
         # never the reason a pipeline goes red unless the caller asked for that.
         STATUS="failed"
+        # The customer's gate, on every path that ends the job: findings at the fail-on bar (exit 2),
+        # or a scan that ran and did not finish (exit 1). The second is not our outage to wave
+        # through: with fail-on set, "the engine crashed" and "nothing at this severity" must never
+        # both be a green job. Without fail-on there is no gate, and it stays a warning.
+        HIT=0
+        UNCHECKED=""
+        enforce_fail_on() {
+          if [ "${HIT}" -gt 0 ]; then
+            vbz_verdict error Visiblaze "visiblaze-iac: ${HIT} finding(s) at or above ${IN_FAIL_ON}"
+            exit 2
+          fi
+          if [ -n "${IN_FAIL_ON}" ] && [ -n "${UNCHECKED}" ]; then
+            vbz_verdict error Visiblaze "visiblaze-iac: NOT CHECKED: ${UNCHECKED}, so this job cannot say there is nothing at or above ${IN_FAIL_ON}. Re-run it, or raise timeout if it ran out of time."
+            exit 1
+          fi
+        }
         bail() {
           local level="$1"; shift
           vbz_operational "${level}" Visiblaze "visiblaze-iac: $*"
@@ -195,10 +215,7 @@ runs:
           # that point (no token, a refused upload) must not switch THEIR gate off: the findings
           # are real whether or not we stored them. Zero before the scan, so earlier failures
           # are untouched.
-          if [ "${HIT:-0}" -gt 0 ]; then
-            vbz_verdict error Visiblaze "visiblaze-iac: ${HIT} finding(s) at or above ${IN_FAIL_ON}"
-            exit 2
-          fi
+          enforce_fail_on
           if [ "${IN_FAIL_ON_ERROR}" = "true" ]; then exit 1; fi
           exit 0
         }
@@ -510,10 +527,12 @@ runs:
           rc=$?
           if [ "$rc" -ne 0 ]; then
             [ -n "${soft}" ] && return 1
+            UNCHECKED="the scan did not complete"
             bail error "the scan of ${commit} did not complete (exit ${rc})"
           fi
           if ! jq -e '.findings | type == "array"' "${out}" >/dev/null 2>&1; then
             [ -n "${soft}" ] && return 1
+            UNCHECKED="the scan wrote no readable result"
             bail error "the scan of ${commit} wrote no readable payload"
           fi
         }
@@ -553,6 +572,15 @@ runs:
         N_DECL=$(jq '.declarations // [] | length' "${PAYLOAD}")
         COMPLETE=$(jq -r '.complete' "${PAYLOAD}")
         STATUS="complete"
+        if [ "${COMPLETE}" != "true" ]; then
+          UNCHECKED="the scan did not finish"
+          vbz_operational warning Visiblaze "visiblaze-iac: the scan did not finish, so its findings are not the whole answer: $(jq -r '[.notes // [] | .[] | select(test("ran out of time|the scan failed"))] | join("; ")' "${PAYLOAD}" | head -c 600)"
+        fi
+        # Files the scanner could not parse. The rest was checked, so the job is not failed for them.
+        N_UNREAD=$(jq '.unread // [] | length' "${PAYLOAD}")
+        if [ "${N_UNREAD}" -gt 0 ]; then
+          vbz_operational warning Visiblaze "visiblaze-iac: ${N_UNREAD} file(s) could not be parsed and were not checked: $(jq -r '.unread[0:10] | join(", ")' "${PAYLOAD}")"
+        fi
 
         {
           echo "findings=${N_FIND}"
@@ -571,6 +599,7 @@ runs:
           echo "| Findings | ${N_FIND} |"
           echo "| Resources located | ${N_DECL} |"
           echo "| Scan complete | ${COMPLETE} |"
+          [ "${N_UNREAD}" -eq 0 ] || echo "| Files that could not be parsed | ${N_UNREAD} |"
           if [ -n "${BASE_COMMIT}" ]; then
             echo "| Merge base | \`${BASE_COMMIT}\` ($(jq '.findings | length' "${BASE_PAYLOAD}") finding(s)) |"
           fi
@@ -589,22 +618,14 @@ runs:
         # before reaching it, so a policy being trialled in dry-run never fired), a sent scan,
         # and any failure of ours after this point -- bail checks HIT, because a refused upload
         # used to bail first, so an outage on our side switched the customer's own gate off.
-        HIT=0
         if [ -n "${IN_FAIL_ON}" ]; then
           HIT=$(jq --arg t "${IN_FAIL_ON}" '
             ["low","medium","high","critical"] as $rank
             | ($rank | index($t)) as $ti
             | [.findings[] | (.severity // "" | ascii_downcase) as $s
                 | select(($rank | index($s)) != null and ($rank | index($s)) >= $ti)] | length' "${PAYLOAD}") \
-            || bail error "could not evaluate fail-on against the scan payload"
+            || { HIT=0; UNCHECKED="fail-on could not be evaluated"; bail error "could not evaluate fail-on against the scan payload"; }
         fi
-        enforce_fail_on() {
-          if [ "${HIT}" -gt 0 ]; then
-            vbz_verdict error Visiblaze "visiblaze-iac: ${HIT} finding(s) at or above ${IN_FAIL_ON}"
-            exit 2
-          fi
-        }
-
         if [ "${IN_DRY_RUN}" = "true" ]; then
           echo "delivery-status=dry-run" >> "$GITHUB_OUTPUT"
           vbz_operational notice Visiblaze "visiblaze-iac: dry run — ${N_FIND} finding(s), ${N_DECL} resource(s) located, nothing sent"
